@@ -1,8 +1,8 @@
 id = "herdr-agent-metrics"
 name = "Agent Metrics"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.8.0"
-description = "Lightweight context, session token, and account-limit metrics for Claude, Codex, and TraeX."
+description = "Lightweight context, session token, and optional account-limit metrics for Claude Code, Codex, and TraeX."
 platforms = ["linux", "macos"]
 
 [[events]]

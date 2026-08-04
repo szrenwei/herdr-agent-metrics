@@ -20,13 +20,7 @@ multi-account UI, or limits pane.
 - Python 3.10 or newer
 - Linux or macOS
 
-## Development install
-
-```sh
-herdr plugin link . --enabled
-```
-
-For a Marketplace release, installation will be:
+## Install
 
 ```sh
 herdr plugin install szrenwei/herdr-agent-metrics
@@ -49,6 +43,12 @@ Then reload Herdr and refresh the current pane:
 ```sh
 herdr server reload-config
 herdr plugin action invoke refresh --plugin herdr-agent-metrics
+```
+
+For exact Claude context percentages, run the one-time per-computer setup:
+
+```sh
+herdr plugin action invoke setup-claude --plugin herdr-agent-metrics
 ```
 
 ## Data sources
@@ -108,6 +108,7 @@ herdr plugin action invoke refresh --plugin herdr-agent-metrics
 ## Development
 
 ```sh
+herdr plugin link . --enabled
 python3 -m unittest -v test_agent_metrics.py
 python3 -m py_compile agent_metrics.py
 ```
