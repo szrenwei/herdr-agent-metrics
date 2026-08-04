@@ -26,6 +26,20 @@ contexts = ["workspace", "pane"]
 command = ["python3", "agent_metrics.py", "setup"]
 
 [[actions]]
+id = "setup-claude"
+title = "Set up Claude exact context metrics"
+description = "Back up Claude settings, preserve its current status line, and install the Agent Metrics bridge."
+contexts = ["workspace", "pane"]
+command = ["python3", "agent_metrics.py", "setup-claude"]
+
+[[actions]]
+id = "remove-claude-hook"
+title = "Remove Claude metrics hook"
+description = "Restore the status line saved by setup-claude and remove the managed bridge."
+contexts = ["workspace", "pane"]
+command = ["python3", "agent_metrics.py", "remove-claude-hook"]
+
+[[actions]]
 id = "status"
 title = "Show Agent Metrics status"
 contexts = ["workspace", "pane"]

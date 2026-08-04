@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,13 @@ import agent_metrics
 
 
 class AgentMetricsTest(unittest.TestCase):
+    def integration_environment(self, root: Path) -> dict[str, str]:
+        return {
+            "HERDR_AGENT_METRICS_CONFIG_DIR": str(root / "herdr-config"),
+            "HERDR_AGENT_METRICS_CLAUDE_SETTINGS": str(root / ".claude/settings.json"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+        }
+
     def test_parse_codex_rollout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "rollout.jsonl"
@@ -203,6 +211,125 @@ class AgentMetricsTest(unittest.TestCase):
                 (root / "cache/herdr-agent-metrics/claude/session-1.json").read_text()
             )
             self.assertNotIn("workspace", cached)
+
+    def test_setup_claude_is_idempotent_and_remove_restores_statusline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / ".claude/settings.json"
+            settings.parent.mkdir(parents=True)
+            original = {
+                "permissions": {"allow": ["Read"]},
+                "statusLine": {"type": "command", "command": "bash /opt/my-status.sh"},
+            }
+            settings.write_text(json.dumps(original))
+            environment = self.integration_environment(root)
+            with (
+                mock.patch.dict(os.environ, environment, clear=False),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                self.assertEqual(agent_metrics.setup_claude(), 0)
+                managed = json.loads(settings.read_text())
+                command = managed["statusLine"]["command"]
+                self.assertIn("claude-statusline", command)
+                self.assertIn("bash /opt/my-status.sh", command)
+                bridge = root / "herdr-config/claude-statusline.py"
+                state = root / "herdr-config/claude-integration.json"
+                self.assertTrue(bridge.is_file())
+                self.assertTrue(state.is_file())
+                backups = list(settings.parent.glob("settings.json.herdr-agent-metrics.bak.*"))
+                self.assertEqual(len(backups), 1)
+
+                bridge.write_text(f'# {agent_metrics.BRIDGE_MARKER}\n# stale bridge\n')
+                self.assertEqual(agent_metrics.setup_claude(), 0)
+                self.assertIn("def main", bridge.read_text())
+                self.assertEqual(
+                    len(list(settings.parent.glob("settings.json.herdr-agent-metrics.bak.*"))),
+                    1,
+                )
+
+                self.assertEqual(agent_metrics.remove_claude_hook(), 0)
+                self.assertEqual(json.loads(settings.read_text()), original)
+                self.assertFalse(bridge.exists())
+                self.assertFalse(state.exists())
+                self.assertEqual(
+                    len(list(settings.parent.glob("settings.json.herdr-agent-metrics.bak.*"))),
+                    2,
+                )
+
+    def test_remove_claude_refuses_to_overwrite_newer_user_statusline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / ".claude/settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("{}\n")
+            environment = self.integration_environment(root)
+            with (
+                mock.patch.dict(os.environ, environment, clear=False),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                agent_metrics.setup_claude()
+                document = json.loads(settings.read_text())
+                document["statusLine"] = {"type": "command", "command": "new-user-command"}
+                settings.write_text(json.dumps(document))
+                with self.assertRaises(agent_metrics.IntegrationError):
+                    agent_metrics.remove_claude_hook()
+                self.assertEqual(json.loads(settings.read_text())["statusLine"]["command"], "new-user-command")
+                self.assertTrue((root / "herdr-config/claude-integration.json").exists())
+
+    def test_setup_claude_refuses_to_overwrite_unmanaged_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / ".claude/settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("{}\n")
+            bridge = root / "herdr-config/claude-statusline.py"
+            bridge.parent.mkdir(parents=True)
+            bridge.write_text("# belongs to somebody else\n")
+            environment = self.integration_environment(root)
+            with mock.patch.dict(os.environ, environment, clear=False):
+                with self.assertRaises(agent_metrics.IntegrationError):
+                    agent_metrics.setup_claude()
+            self.assertEqual(json.loads(settings.read_text()), {})
+            self.assertEqual(bridge.read_text(), "# belongs to somebody else\n")
+
+    def test_installed_claude_bridge_captures_exact_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / ".claude/settings.json"
+            settings.parent.mkdir(parents=True)
+            settings.write_text("{}\n")
+            environment = self.integration_environment(root)
+            with (
+                mock.patch.dict(os.environ, environment, clear=False),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                agent_metrics.setup_claude()
+            managed = json.loads(settings.read_text())["statusLine"]["command"]
+            payload = json.dumps(
+                {
+                    "session_id": "installed-session",
+                    "context_window": {
+                        "current_usage": {"input_tokens": 25},
+                        "total_input_tokens": 30,
+                        "total_output_tokens": 5,
+                        "context_window_size": 200_000,
+                    },
+                }
+            )
+            completed = subprocess.run(
+                managed,
+                shell=True,
+                input=payload,
+                text=True,
+                env={**os.environ, **environment, "HERDR_PANE_ID": ""},
+                check=False,
+                capture_output=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            cached = json.loads(
+                (root / "cache/herdr-agent-metrics/claude/installed-session.json").read_text()
+            )
+            self.assertEqual(cached["context_window"], 200_000)
 
 
 if __name__ == "__main__":

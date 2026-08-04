@@ -26,6 +26,12 @@ multi-account UI, or limits pane.
 herdr plugin link . --enabled
 ```
 
+For a Marketplace release, installation will be:
+
+```sh
+herdr plugin install szrenwei/herdr-agent-metrics
+```
+
 Add the metric tokens to `~/.config/herdr/config.toml`:
 
 ```toml
@@ -61,28 +67,40 @@ Claude transcripts contain current token counts but do not consistently carry
 the context-window size. Agent Metrics can consume Claude Code's official
 status-line JSON to capture the exact window and optional subscription limits.
 
-Run this to print the absolute command for the installed plugin:
+Enable it once on each computer:
 
 ```sh
-herdr plugin action invoke setup --plugin herdr-agent-metrics
+herdr plugin action invoke setup-claude --plugin herdr-agent-metrics
 ```
 
-Set `statusLine.command` in Claude Code settings to the printed command. To
-preserve an existing status line, append its executable after `--`:
+The action:
 
-```text
-python3 /absolute/path/agent_metrics.py claude-statusline -- /existing/statusline-command
+- backs up `~/.claude/settings.json`;
+- copies the bridge to Herdr's stable plugin config directory;
+- preserves and invokes any existing status-line command;
+- changes only the top-level `statusLine` setting;
+- is idempotent, and refreshes the managed bridge after plugin upgrades;
+- never stops or restarts Claude.
+
+Remove the integration before uninstalling the plugin:
+
+```sh
+herdr plugin action invoke remove-claude-hook --plugin herdr-agent-metrics
 ```
 
 The original JSON is passed to the existing command unchanged. Agent Metrics
 prints nothing of its own, so it does not alter the status-line appearance.
-This first version only prints setup instructions and never rewrites Claude
-settings automatically.
+
+Removal restores the exact `statusLine` value captured during setup. If that
+setting was changed afterward, removal refuses to overwrite the newer value.
+Timestamped settings backups remain beside `settings.json` for recovery.
 
 ## Actions
 
 ```sh
 herdr plugin action invoke setup --plugin herdr-agent-metrics
+herdr plugin action invoke setup-claude --plugin herdr-agent-metrics
+herdr plugin action invoke remove-claude-hook --plugin herdr-agent-metrics
 herdr plugin action invoke status --plugin herdr-agent-metrics
 herdr plugin action invoke refresh --plugin herdr-agent-metrics
 ```

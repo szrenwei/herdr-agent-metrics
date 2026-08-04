@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
 from pathlib import Path
+import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +24,12 @@ SOURCE = "herdr-agent-metrics"
 SUPPORTED_AGENTS = {"claude", "codex", "traex"}
 SETTLED_STATES = {"idle", "done", "blocked", "unknown"}
 TAIL_BYTES = 512 * 1024
+BRIDGE_MARKER = "HERDR_AGENT_METRICS_CLAUDE_BRIDGE_V1"
+INTEGRATION_STATE_VERSION = 1
+
+
+class IntegrationError(RuntimeError):
+    """A safe Claude integration precondition failed."""
 
 
 @dataclass(frozen=True)
@@ -357,6 +366,276 @@ def atomic_json(path: Path, value: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def atomic_write(path: Path, content: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def pretty_json(value: Mapping[str, Any]) -> bytes:
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def plugin_config_dir() -> Path:
+    configured = os.environ.get("HERDR_AGENT_METRICS_CONFIG_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    try:
+        completed = subprocess.run(
+            ["herdr", "plugin", "config-dir", PLUGIN_ID],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        completed = None
+    if completed is not None and completed.returncode == 0 and completed.stdout.strip():
+        return Path(completed.stdout.strip()).expanduser()
+    configured_home = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(configured_home).expanduser() if configured_home else Path.home() / ".config"
+    return base / "herdr" / "plugins" / "config" / PLUGIN_ID
+
+
+def claude_settings_path() -> Path:
+    explicit = os.environ.get("HERDR_AGENT_METRICS_CLAUDE_SETTINGS")
+    if explicit:
+        return Path(explicit).expanduser()
+    configured = os.environ.get("CLAUDE_CONFIG_DIR")
+    root = Path(configured).expanduser() if configured else Path.home() / ".claude"
+    return root / "settings.json"
+
+
+def claude_bridge_path() -> Path:
+    return plugin_config_dir() / "claude-statusline.py"
+
+
+def claude_integration_state_path() -> Path:
+    return plugin_config_dir() / "claude-integration.json"
+
+
+def load_json_document(path: Path, missing: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if not path.exists():
+        return dict(missing or {})
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise IntegrationError(f"invalid JSON at {path}: {error}") from error
+    except OSError as error:
+        raise IntegrationError(f"cannot read {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise IntegrationError(f"expected a JSON object at {path}")
+    return value
+
+
+def backup_file(path: Path) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = path.with_name(f"{path.name}.{PLUGIN_ID}.bak.{timestamp}")
+    try:
+        shutil.copy2(path, backup)
+    except OSError as error:
+        raise IntegrationError(f"cannot back up {path}: {error}") from error
+    return backup
+
+
+def install_claude_bridge(destination: Path) -> bool:
+    source = Path(__file__).resolve()
+    try:
+        content = source.read_bytes()
+    except OSError as error:
+        raise IntegrationError(f"cannot read plugin bridge source: {error}") from error
+    if BRIDGE_MARKER.encode() not in content:
+        raise IntegrationError("plugin source is missing its Claude bridge marker")
+    if destination.exists():
+        try:
+            existing = destination.read_bytes()
+        except OSError as error:
+            raise IntegrationError(f"cannot read existing bridge {destination}: {error}") from error
+        if existing == content:
+            return False
+        if BRIDGE_MARKER.encode() not in existing:
+            raise IntegrationError(f"refusing to overwrite unmanaged bridge: {destination}")
+    atomic_write(destination, content, 0o700)
+    return True
+
+
+def existing_statusline_command(status_line: Any) -> str | None:
+    if status_line is None:
+        return None
+    if not isinstance(status_line, Mapping):
+        raise IntegrationError("Claude statusLine must be a JSON object")
+    if status_line.get("type") != "command":
+        raise IntegrationError("Claude statusLine is present but is not a command")
+    command = status_line.get("command")
+    if not isinstance(command, str) or not command.strip():
+        raise IntegrationError("Claude statusLine.command must be a non-empty string")
+    if PLUGIN_ID in command and "claude-statusline" in command:
+        raise IntegrationError(
+            "Claude statusLine already references Agent Metrics but no managed state was found"
+        )
+    return command
+
+
+def managed_claude_statusline(bridge: Path, existing_command: str | None) -> dict[str, str]:
+    command = f"python3 {shlex.quote(str(bridge))} claude-statusline"
+    if existing_command:
+        command += f" -- sh -c {shlex.quote(existing_command)}"
+    return {"type": "command", "command": command}
+
+
+def load_integration_state(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    state = load_json_document(path)
+    if state.get("version") != INTEGRATION_STATE_VERSION:
+        raise IntegrationError(f"unsupported Claude integration state at {path}")
+    if not isinstance(state.get("managed_status_line"), dict):
+        raise IntegrationError(f"invalid Claude integration state at {path}")
+    return state
+
+
+def setup_claude() -> int:
+    settings = claude_settings_path()
+    bridge = claude_bridge_path()
+    state_path = claude_integration_state_path()
+    document = load_json_document(settings)
+    state = load_integration_state(state_path)
+
+    if state is not None:
+        if str(settings) != state.get("settings_path"):
+            raise IntegrationError(
+                f"managed state belongs to a different settings file: {state.get('settings_path')}"
+            )
+        if document.get("statusLine") != state.get("managed_status_line"):
+            raise IntegrationError(
+                "Claude statusLine changed after setup; refusing to overwrite the user's newer value"
+            )
+        bridge_changed = install_claude_bridge(bridge)
+        print("Claude Agent Metrics integration")
+        print(f"  settings: {settings}")
+        print(f"  bridge:   {bridge}")
+        print("  configured: yes")
+        print(f"  bridge updated: {'yes' if bridge_changed else 'no'}")
+        return 0
+
+    status_line_present = "statusLine" in document
+    original_status_line = document.get("statusLine")
+    original_command = existing_statusline_command(original_status_line)
+    managed = managed_claude_statusline(bridge, original_command)
+    try:
+        previous_bridge = bridge.read_bytes() if bridge.exists() else None
+        previous_bridge_mode = bridge.stat().st_mode & 0o777 if bridge.exists() else 0o700
+    except OSError as error:
+        raise IntegrationError(f"cannot inspect existing bridge {bridge}: {error}") from error
+    bridge_changed = install_claude_bridge(bridge)
+    state_document = {
+        "version": INTEGRATION_STATE_VERSION,
+        "settings_path": str(settings),
+        "status_line_present": status_line_present,
+        "original_status_line": original_status_line,
+        "managed_status_line": managed,
+    }
+    updated = dict(document)
+    updated["statusLine"] = managed
+    mode = settings.stat().st_mode & 0o777 if settings.exists() else 0o600
+    try:
+        backup = backup_file(settings) if settings.exists() else None
+        atomic_json(state_path, state_document)
+        atomic_write(settings, pretty_json(updated), mode)
+    except (IntegrationError, OSError) as error:
+        state_path.unlink(missing_ok=True)
+        if bridge_changed:
+            if previous_bridge is None:
+                bridge.unlink(missing_ok=True)
+            else:
+                atomic_write(bridge, previous_bridge, previous_bridge_mode)
+        if isinstance(error, IntegrationError):
+            raise
+        raise IntegrationError(f"cannot update Claude settings: {error}") from error
+
+    print("Claude Agent Metrics integration installed")
+    print(f"  settings: {settings}")
+    print(f"  bridge:   {bridge}")
+    print(f"  preserved existing status line: {'yes' if original_command else 'not present'}")
+    if backup:
+        print(f"  backup:   {backup}")
+    print("  running Claude processes were not stopped or restarted")
+    return 0
+
+
+def remove_claude_hook() -> int:
+    state_path = claude_integration_state_path()
+    state = load_integration_state(state_path)
+    if state is None:
+        print("Claude Agent Metrics integration is not configured")
+        return 0
+    settings_value = state.get("settings_path")
+    if not isinstance(settings_value, str) or not settings_value:
+        raise IntegrationError(f"invalid settings path in {state_path}")
+    settings = Path(settings_value)
+    document = load_json_document(settings)
+    if document.get("statusLine") != state.get("managed_status_line"):
+        raise IntegrationError(
+            "Claude statusLine changed after setup; refusing to overwrite the user's newer value"
+        )
+
+    bridge = claude_bridge_path()
+    if bridge.exists():
+        try:
+            content = bridge.read_bytes()
+        except OSError as error:
+            raise IntegrationError(f"cannot read managed bridge {bridge}: {error}") from error
+        if BRIDGE_MARKER.encode() not in content:
+            raise IntegrationError(f"refusing to remove unmanaged bridge: {bridge}")
+
+    updated = dict(document)
+    if state.get("status_line_present"):
+        updated["statusLine"] = state.get("original_status_line")
+    else:
+        updated.pop("statusLine", None)
+    backup = backup_file(settings) if settings.exists() else None
+    mode = settings.stat().st_mode & 0o777 if settings.exists() else 0o600
+    atomic_write(settings, pretty_json(updated), mode)
+
+    if bridge.exists():
+        bridge.unlink()
+    state_path.unlink()
+
+    print("Claude Agent Metrics integration removed")
+    print(f"  restored settings: {settings}")
+    print(f"  backup: {backup if backup else 'not needed'}")
+    print("  bridge and managed state removed")
+    return 0
+
+
+def claude_integration_status() -> str:
+    try:
+        state = load_integration_state(claude_integration_state_path())
+        if state is None:
+            return "not configured"
+        settings_value = state.get("settings_path")
+        if not isinstance(settings_value, str):
+            return "invalid managed state"
+        document = load_json_document(Path(settings_value))
+        bridge = claude_bridge_path()
+        if document.get("statusLine") != state.get("managed_status_line"):
+            return "settings changed after setup"
+        if not bridge.is_file() or BRIDGE_MARKER.encode() not in bridge.read_bytes():
+            return "managed bridge missing"
+        return "configured"
+    except (IntegrationError, OSError):
+        return "invalid managed state"
+
+
 def claude_limit(rate_limits: Any) -> LimitWindow | None:
     if not isinstance(rate_limits, Mapping):
         return None
@@ -550,7 +829,6 @@ def run_claude_statusline(command: Sequence[str]) -> int:
 
 
 def show_setup() -> int:
-    script = Path(__file__).resolve()
     print("Agent Metrics")
     print("\nAdd these rows under [ui.sidebar.agents]:")
     print('rows = [')
@@ -558,10 +836,11 @@ def show_setup() -> int:
     print('  ["agent", "$usage"],')
     print('  ["$context", "$limit"],')
     print(']')
-    print("\nClaude exact window support (optional):")
-    print("Set Claude Code statusLine.command to a command shaped like:")
-    print(f'python3 {script} claude-statusline -- <your-existing-statusline-command>')
-    print("The existing command receives the original JSON unchanged.")
+    print("\nEnable exact Claude context windows once on this computer:")
+    print(f"herdr plugin action invoke setup-claude --plugin {PLUGIN_ID}")
+    print("The action backs up settings and preserves the existing status line.")
+    print("Remove it with:")
+    print(f"herdr plugin action invoke remove-claude-hook --plugin {PLUGIN_ID}")
     print("No Herdr, Claude, Codex, or TraeX configuration was modified.")
     return 0
 
@@ -570,6 +849,7 @@ def show_status() -> int:
     print("Agent Metrics")
     print(f"  Claude transcripts: {claude_projects_root()}")
     print(f"  Claude status-line cache: {claude_cache_dir()}")
+    print(f"  Claude exact context: {claude_integration_status()}")
     print(f"  Codex sessions: {Path(os.environ.get('CODEX_HOME', Path.home() / '.codex')).expanduser() / 'sessions'}")
     print(f"  TraeX home: {Path(os.environ.get('TRAE_HOME', Path.home() / '.trae')).expanduser()}")
     print("  supported agents: claude, codex, traex")
@@ -585,6 +865,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     statusline_parser = subparsers.add_parser("claude-statusline")
     statusline_parser.add_argument("passthrough", nargs=argparse.REMAINDER)
     subparsers.add_parser("setup")
+    subparsers.add_parser("setup-claude")
+    subparsers.add_parser("remove-claude-hook")
     subparsers.add_parser("status")
     return parser.parse_args(argv)
 
@@ -597,10 +879,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_claude_statusline(args.passthrough)
     if args.command == "setup":
         return show_setup()
+    if args.command == "setup-claude":
+        return setup_claude()
+    if args.command == "remove-claude-hook":
+        return remove_claude_hook()
     if args.command == "status":
         return show_status()
     return 2
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except IntegrationError as error:
+        print(f"Agent Metrics: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
