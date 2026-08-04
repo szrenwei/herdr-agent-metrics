@@ -1,0 +1,32 @@
+id = "herdr-agent-metrics"
+name = "Agent Metrics"
+version = "0.1.0"
+min_herdr_version = "0.8.0"
+description = "Lightweight context, session token, and account-limit metrics for Claude, Codex, and TraeX."
+platforms = ["linux", "macos"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["python3", "agent_metrics.py", "refresh"]
+
+[[events]]
+on = "pane.focused"
+command = ["python3", "agent_metrics.py", "refresh"]
+
+[[actions]]
+id = "refresh"
+title = "Refresh agent metrics"
+contexts = ["workspace", "pane"]
+command = ["python3", "agent_metrics.py", "refresh", "--force"]
+
+[[actions]]
+id = "setup"
+title = "Show Agent Metrics setup"
+contexts = ["workspace", "pane"]
+command = ["python3", "agent_metrics.py", "setup"]
+
+[[actions]]
+id = "status"
+title = "Show Agent Metrics status"
+contexts = ["workspace", "pane"]
+command = ["python3", "agent_metrics.py", "status"]
