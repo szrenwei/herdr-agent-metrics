@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Resolve a TraeX pane's rollout from the per-pane sidecar written by the
+  `herdr-traex` plugin (`$XDG_CACHE_HOME/herdr-agent-metrics/traex-pane/<pane-id>.json`)
+  before falling back to the `state_5.sqlite` working-directory lookup. This
+  attaches context and usage to the correct rollout when several TraeX panes
+  share one working directory.
+
 ## 0.2.0
 
 First public release.

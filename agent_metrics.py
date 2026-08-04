@@ -27,6 +27,14 @@ TAIL_BYTES = 512 * 1024
 BRIDGE_MARKER = "HERDR_AGENT_METRICS_CLAUDE_BRIDGE_V1"
 INTEGRATION_STATE_VERSION = 1
 
+# Shared per-pane sidecar contract with the herdr-traex plugin. TraeX panes
+# carry no session identity in Herdr's pane API, so herdr-traex records the
+# exact rollout it saw in each hook payload under this cache directory, keyed by
+# Herdr pane id. Reading it here matches a pane to its own rollout instead of
+# guessing the newest thread in the working directory (which would collapse
+# several TraeX panes in one directory onto a single rollout).
+TRAEX_SIDECAR_SUBDIR = "traex-pane"
+
 
 class IntegrationError(RuntimeError):
     """A safe Claude integration precondition failed."""
@@ -250,7 +258,40 @@ def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> 
     return None
 
 
-def resolve_traex_rollout(session: Mapping[str, Any] | None, cwd: str) -> Path | None:
+def traex_sidecar_dir() -> Path:
+    configured = os.environ.get("XDG_CACHE_HOME")
+    base = Path(configured).expanduser() if configured else Path.home() / ".cache"
+    return base / PLUGIN_ID / TRAEX_SIDECAR_SUBDIR
+
+
+def traex_sidecar_key(pane_id: str) -> str:
+    """Mirror herdr-traex's pane-id sanitization for the sidecar filename stem."""
+    return "".join(char if char.isalnum() or char in "-_" else "_" for char in pane_id)
+
+
+def traex_sidecar_rollout(pane_id: str) -> Path | None:
+    if not pane_id:
+        return None
+    path = traex_sidecar_dir() / f"{traex_sidecar_key(pane_id)}.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    transcript = raw.get("transcript_path")
+    if not isinstance(transcript, str) or not transcript:
+        return None
+    candidate = Path(transcript).expanduser()
+    return candidate if candidate.is_file() else None
+
+
+def resolve_traex_rollout(
+    session: Mapping[str, Any] | None, cwd: str, pane_id: str = ""
+) -> Path | None:
+    sidecar = traex_sidecar_rollout(pane_id)
+    if sidecar is not None:
+        return sidecar
     home = Path(os.environ.get("TRAE_HOME", Path.home() / ".trae")).expanduser()
     root = home / "cli" / "sessions"
     direct = resolve_rollout(root, session, cwd)
@@ -763,12 +804,14 @@ def resolve_metrics(agent: str, pane: Mapping[str, Any]) -> Metrics | None:
     cwd = cwd if isinstance(cwd, str) else ""
     session = pane.get("agent_session")
     session = session if isinstance(session, Mapping) else None
+    pane_id = pane.get("pane_id")
+    pane_id = pane_id if isinstance(pane_id, str) else ""
     if agent == "codex":
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
         path = resolve_rollout(home / "sessions", session, cwd)
         return parse_rollout(path) if path else None
     if agent == "traex":
-        path = resolve_traex_rollout(session, cwd)
+        path = resolve_traex_rollout(session, cwd, pane_id)
         return parse_rollout(path) if path else None
     if agent == "claude":
         transcript = resolve_claude_transcript(session, cwd)

@@ -165,6 +165,80 @@ class AgentMetricsTest(unittest.TestCase):
                 found = agent_metrics.resolve_traex_rollout(None, "/repo")
         self.assertEqual(found, rollout)
 
+    def test_traex_sidecar_rollout_is_preferred(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rollout = root / "sessions/pane-rollout.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text("{}\n")
+            cache = root / "cache"
+            sidecar = cache / agent_metrics.PLUGIN_ID / agent_metrics.TRAEX_SIDECAR_SUBDIR
+            sidecar.mkdir(parents=True)
+            (sidecar / "wH_p1.json").write_text(
+                json.dumps({"version": 1, "transcript_path": str(rollout)})
+            )
+            # A misleading TRAE_HOME thread must lose to the sidecar match.
+            home = root / "trae"
+            other = home / "cli/sessions/other.jsonl"
+            other.parent.mkdir(parents=True)
+            other.write_text("{}\n")
+            database = home / "cli/state_5.sqlite"
+            with sqlite3.connect(database) as connection:
+                connection.execute(
+                    "CREATE TABLE threads (rollout_path TEXT, cwd TEXT, "
+                    "updated_at INTEGER, updated_at_ms INTEGER)"
+                )
+                connection.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?)",
+                    (str(other), "/repo", 1, 1000),
+                )
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": str(cache), "TRAE_HOME": str(home)},
+            ):
+                found = agent_metrics.resolve_traex_rollout(None, "/repo", "wH:p1")
+        self.assertEqual(found, rollout)
+
+    def test_traex_sidecar_missing_falls_back_to_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "trae"
+            rollout = home / "cli/sessions/rollout.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text("{}\n")
+            database = home / "cli/state_5.sqlite"
+            with sqlite3.connect(database) as connection:
+                connection.execute(
+                    "CREATE TABLE threads (rollout_path TEXT, cwd TEXT, "
+                    "updated_at INTEGER, updated_at_ms INTEGER)"
+                )
+                connection.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?)",
+                    (str(rollout), "/repo", 1, 1000),
+                )
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": str(root / "empty-cache"), "TRAE_HOME": str(home)},
+            ):
+                found = agent_metrics.resolve_traex_rollout(None, "/repo", "wH:p1")
+        self.assertEqual(found, rollout)
+
+    def test_traex_sidecar_stale_path_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cache = root / "cache"
+            sidecar = cache / agent_metrics.PLUGIN_ID / agent_metrics.TRAEX_SIDECAR_SUBDIR
+            sidecar.mkdir(parents=True)
+            (sidecar / "wH_p1.json").write_text(
+                json.dumps({"transcript_path": str(root / "gone.jsonl")})
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": str(cache), "TRAE_HOME": str(root / "no-home")},
+            ):
+                found = agent_metrics.resolve_traex_rollout(None, "", "wH:p1")
+        self.assertIsNone(found)
+
     @mock.patch("agent_metrics.subprocess.run")
     def test_report_metadata_places_pane_before_options(self, run: mock.Mock) -> None:
         run.return_value.returncode = 0
