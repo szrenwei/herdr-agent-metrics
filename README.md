@@ -54,12 +54,19 @@ herdr plugin action invoke setup-claude --plugin herdr-agent-metrics
 ## Data sources
 
 - Codex reads the latest matching `~/.codex/sessions/**/rollout-*.jsonl`.
-- TraeX reads its matching rollout, using `$TRAE_HOME/cli/state_5.sqlite` to
-  resolve the active thread when Herdr has no session identity.
+- TraeX reads its matching rollout. When the companion `herdr-traex` plugin is
+  installed, it resolves the exact rollout from a per-pane sidecar that plugin
+  writes at `$XDG_CACHE_HOME/herdr-agent-metrics/traex-pane/<pane-id>.json`
+  (default `~/.cache/...`); otherwise it falls back to
+  `$TRAE_HOME/cli/state_5.sqlite` to find the active thread for the pane's
+  working directory.
 - Claude reads the matching `~/.claude/projects/**/*.jsonl` transcript.
 
 Herdr agent integrations are recommended because an exact session ID is safer
-than selecting the newest session with the same working directory.
+than selecting the newest session with the same working directory. The TraeX
+sidecar serves the same purpose for TraeX panes, which Herdr does not tag with a
+session identity: it disambiguates multiple TraeX panes that share one working
+directory, which the `state_5.sqlite` fallback alone cannot.
 
 ### Exact Claude context window
 
