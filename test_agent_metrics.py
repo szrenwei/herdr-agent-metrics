@@ -165,6 +165,32 @@ class AgentMetricsTest(unittest.TestCase):
                 found = agent_metrics.resolve_traex_rollout(None, "/repo")
         self.assertEqual(found, rollout)
 
+    def test_traex_state_database_matches_through_symlinked_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "trae"
+            rollout = home / "cli/sessions/rollout.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.write_text("{}\n")
+            # TraeX recorded the resolved path; Herdr hands us a symlink to it.
+            real_repo = Path(directory) / "data/repo"
+            real_repo.mkdir(parents=True)
+            link_repo = Path(directory) / "home/repo"
+            link_repo.parent.mkdir(parents=True)
+            link_repo.symlink_to(real_repo)
+            database = home / "cli/state_5.sqlite"
+            with sqlite3.connect(database) as connection:
+                connection.execute(
+                    "CREATE TABLE threads (rollout_path TEXT, cwd TEXT, "
+                    "updated_at INTEGER, updated_at_ms INTEGER)"
+                )
+                connection.execute(
+                    "INSERT INTO threads VALUES (?, ?, ?, ?)",
+                    (str(rollout), str(real_repo), 1, 1000),
+                )
+            with mock.patch.dict(os.environ, {"TRAE_HOME": str(home)}):
+                found = agent_metrics.resolve_traex_rollout(None, str(link_repo))
+        self.assertEqual(found, rollout)
+
     def test_traex_sidecar_rollout_is_preferred(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

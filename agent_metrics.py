@@ -299,15 +299,22 @@ def resolve_traex_rollout(
         return direct
     database = home / "cli" / "state_5.sqlite"
     if database.is_file() and cwd:
+        normalized_cwd = os.path.realpath(cwd)
         try:
             with sqlite3.connect(f"file:{database}?mode=ro", uri=True, timeout=0.2) as connection:
-                row = connection.execute(
-                    "SELECT rollout_path FROM threads WHERE cwd = ? "
-                    "ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 1",
-                    (cwd,),
-                ).fetchone()
-            if row and isinstance(row[0], str):
-                candidate = Path(row[0]).expanduser()
+                rows = connection.execute(
+                    "SELECT cwd, rollout_path FROM threads "
+                    "ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC LIMIT 250"
+                ).fetchall()
+            for thread_cwd, rollout_path in rows:
+                if not isinstance(thread_cwd, str) or not isinstance(rollout_path, str):
+                    continue
+                # Match on the resolved path so a symlinked home (Herdr may
+                # report /home/... while TraeX recorded /data00/home/...) still
+                # lines up. Rows are newest-first, so the first hit wins.
+                if os.path.realpath(thread_cwd) != normalized_cwd:
+                    continue
+                candidate = Path(rollout_path).expanduser()
                 if candidate.is_file():
                     return candidate
         except (OSError, sqlite3.Error):
