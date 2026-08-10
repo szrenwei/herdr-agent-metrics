@@ -9,7 +9,8 @@ The plugin publishes three optional sidebar tokens:
 
 - `$context`: current context, for example `80% · 207k/258k`
 - `$usage`: cumulative session tokens, for example `Σ 49.5m`
-- `$limit`: account allowance remaining, for example `5h 68% left`
+- `$limit`: account allowance remaining, for example `5h 68% left`, or
+  `5h 68% · 7d 41% left` when the provider exposes more than one window
 
 It deliberately has no history database, notifications, browser-cookie import,
 multi-account UI, or limits pane.
