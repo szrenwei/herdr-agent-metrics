@@ -51,7 +51,7 @@ class Metrics:
     context_tokens: int
     context_window: int | None
     session_tokens: int
-    limit: LimitWindow | None = None
+    limits: tuple[LimitWindow, ...] = ()
 
 
 def number(value: Any) -> float | None:
@@ -103,9 +103,12 @@ def format_tokens(metrics: Metrics) -> dict[str, str | None]:
     else:
         context = compact_count(metrics.context_tokens)
     limit = None
-    if metrics.limit is not None:
-        remaining = max(0, min(100, round(100 - metrics.limit.used_percent)))
-        limit = f"{metrics.limit.label} {remaining}% left"
+    if metrics.limits:
+        windows = [
+            f"{window.label} {max(0, min(100, round(100 - window.used_percent)))}%"
+            for window in metrics.limits
+        ]
+        limit = " · ".join(windows) + " left"
     return {
         "context": context,
         "usage": f"Σ {compact_count(metrics.session_tokens)}",
@@ -187,13 +190,15 @@ def parse_rollout(path: Path) -> Metrics | None:
             continue
         window = integer(info.get("model_context_window"))
         session = token_total(info.get("total_token_usage")) or context
-        latest = Metrics(context, window, session, latest_limit)
-    if latest is not None and latest.limit is None and latest_limit is not None:
+        latest = Metrics(
+            context, window, session, (latest_limit,) if latest_limit else ()
+        )
+    if latest is not None and not latest.limits and latest_limit is not None:
         return Metrics(
             latest.context_tokens,
             latest.context_window,
             latest.session_tokens,
-            latest_limit,
+            (latest_limit,),
         )
     return latest
 
@@ -684,17 +689,18 @@ def claude_integration_status() -> str:
         return "invalid managed state"
 
 
-def claude_limit(rate_limits: Any) -> LimitWindow | None:
+def claude_limits(rate_limits: Any) -> tuple[LimitWindow, ...]:
     if not isinstance(rate_limits, Mapping):
-        return None
+        return ()
+    windows = []
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         item = rate_limits.get(key)
         if not isinstance(item, Mapping):
             continue
         used = number(item.get("used_percentage"))
         if used is not None:
-            return LimitWindow(label, used)
-    return None
+            windows.append(LimitWindow(label, used))
+    return tuple(windows)
 
 
 def parse_claude_statusline(payload: Mapping[str, Any]) -> tuple[str, Metrics] | None:
@@ -715,7 +721,7 @@ def parse_claude_statusline(payload: Mapping[str, Any]) -> tuple[str, Metrics] |
         context_tokens,
         window,
         total_input + total_output,
-        claude_limit(payload.get("rate_limits")),
+        claude_limits(payload.get("rate_limits")),
     )
 
 
@@ -726,10 +732,10 @@ def cache_claude_metrics(session_id: str, metrics: Metrics) -> None:
             "context_tokens": metrics.context_tokens,
             "context_window": metrics.context_window,
             "session_tokens": metrics.session_tokens,
-            "limit": (
-                {"label": metrics.limit.label, "used_percent": metrics.limit.used_percent}
-                if metrics.limit else None
-            ),
+            "limits": [
+                {"label": window.label, "used_percent": window.used_percent}
+                for window in metrics.limits
+            ],
         },
     )
 
@@ -746,14 +752,23 @@ def load_claude_metrics(session_id: str) -> Metrics | None:
     session = integer(raw.get("session_tokens"))
     if context is None or session is None:
         return None
-    limit_raw = raw.get("limit")
-    limit = None
-    if isinstance(limit_raw, Mapping):
-        label = limit_raw.get("label")
-        used = number(limit_raw.get("used_percent"))
+    # "limits" is the current shape; "limit" is the pre-multi-window single
+    # object, still read so caches written by an older version keep working.
+    raw_windows = raw.get("limits")
+    if not isinstance(raw_windows, list):
+        single = raw.get("limit")
+        raw_windows = [single] if isinstance(single, Mapping) else []
+    windows = []
+    for entry in raw_windows:
+        if not isinstance(entry, Mapping):
+            continue
+        label = entry.get("label")
+        used = number(entry.get("used_percent"))
         if isinstance(label, str) and used is not None:
-            limit = LimitWindow(label, used)
-    return Metrics(context, integer(raw.get("context_window")), session, limit)
+            windows.append(LimitWindow(label, used))
+    return Metrics(
+        context, integer(raw.get("context_window")), session, tuple(windows)
+    )
 
 
 def get_pane(pane_id: str) -> dict[str, Any] | None:

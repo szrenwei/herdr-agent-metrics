@@ -50,7 +50,7 @@ class AgentMetricsTest(unittest.TestCase):
                 50_000,
                 200_000,
                 800_000,
-                agent_metrics.LimitWindow("5h", 25),
+                (agent_metrics.LimitWindow("5h", 25),),
             ),
         )
 
@@ -127,7 +127,7 @@ class AgentMetricsTest(unittest.TestCase):
                     410,
                     1_000_000,
                     1_250,
-                    agent_metrics.LimitWindow("5h", 40),
+                    (agent_metrics.LimitWindow("5h", 40),),
                 ),
             ),
         )
@@ -138,12 +138,63 @@ class AgentMetricsTest(unittest.TestCase):
                 50_000,
                 200_000,
                 1_250_000,
-                agent_metrics.LimitWindow("5h", 25),
+                (agent_metrics.LimitWindow("5h", 25),),
             )
         )
         self.assertEqual(tokens["context"], "25% · 50k/200k")
         self.assertEqual(tokens["usage"], "Σ 1.2m")
         self.assertEqual(tokens["limit"], "5h 75% left")
+
+    def test_format_tokens_renders_every_window(self) -> None:
+        tokens = agent_metrics.format_tokens(
+            agent_metrics.Metrics(
+                50_000,
+                200_000,
+                1_250_000,
+                (
+                    agent_metrics.LimitWindow("5h", 25),
+                    agent_metrics.LimitWindow("7d", 60),
+                ),
+            )
+        )
+        self.assertEqual(tokens["limit"], "5h 75% · 7d 40% left")
+
+    def test_claude_limits_keeps_both_windows(self) -> None:
+        self.assertEqual(
+            agent_metrics.claude_limits(
+                {
+                    "five_hour": {"used_percentage": 13.0},
+                    "seven_day": {"used_percentage": 20.0},
+                }
+            ),
+            (
+                agent_metrics.LimitWindow("5h", 13.0),
+                agent_metrics.LimitWindow("7d", 20.0),
+            ),
+        )
+
+    def test_claude_limits_without_rate_limits(self) -> None:
+        self.assertEqual(agent_metrics.claude_limits(None), ())
+
+    def test_load_claude_metrics_reads_legacy_single_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache)}):
+                target = agent_metrics.claude_cache_dir()
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "session-1.json").write_text(
+                    json.dumps(
+                        {
+                            "context_tokens": 100,
+                            "context_window": 1_000,
+                            "session_tokens": 200,
+                            "limit": {"label": "5h", "used_percent": 25.0},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                metrics = agent_metrics.load_claude_metrics("session-1")
+        self.assertEqual(metrics.limits, (agent_metrics.LimitWindow("5h", 25.0),))
 
     def test_traex_state_database_resolves_latest_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
