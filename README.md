@@ -8,8 +8,14 @@ shown.
 The plugin publishes three optional sidebar tokens:
 
 - `$context`: current context, for example `80% · 207k/258k`
-- `$usage`: cumulative session tokens, for example `Σ 49.5m`
+- `$usage`: session tokens consumed, for example `Σ 709k`
 - `$limit`: account allowance remaining, for example `5h 68% left`
+
+`$usage` counts what the session actually consumed: fresh input, cache writes,
+and output. Prompt tokens **read back from cache** are excluded, because the
+whole conversation prefix is re-reported every turn — counting it would make the
+figure grow with the square of the turn count rather than with the work done.
+`$context` does include them, since they occupy the window.
 
 It deliberately has no history database, notifications, browser-cookie import,
 multi-account UI, or limits pane.

@@ -83,6 +83,25 @@ def token_total(value: Any) -> int:
     return sum(integer(value.get(field)) or 0 for field in fields)
 
 
+def cached_read_tokens(value: Any) -> int:
+    """Prompt tokens served from cache rather than re-sent.
+
+    Cache *writes* are excluded: those are new tokens, paid for once. Only reads
+    are double counting -- the whole conversation prefix is re-reported every
+    turn, so a session total that includes them grows with the square of the
+    turn count rather than with the work done.
+    """
+    if not isinstance(value, Mapping):
+        return 0
+    fields = ("cached_input_tokens", "cache_read_input_tokens")
+    return sum(integer(value.get(field)) or 0 for field in fields)
+
+
+def fresh_total(value: Any) -> int:
+    """Tokens a session actually consumed: everything except cache reads."""
+    return max(token_total(value) - cached_read_tokens(value), 0)
+
+
 def compact_count(value: int) -> str:
     if value >= 1_000_000:
         rendered = f"{value / 1_000_000:.1f}".rstrip("0").rstrip(".")
@@ -186,7 +205,9 @@ def parse_rollout(path: Path) -> Metrics | None:
         if context <= 0:
             continue
         window = integer(info.get("model_context_window"))
-        session = token_total(info.get("total_token_usage")) or context
+        # Context keeps cache reads -- they occupy the window. The session total
+        # drops them, or every turn re-counts the entire prefix.
+        session = fresh_total(info.get("total_token_usage")) or context
         latest = Metrics(context, window, session, latest_limit)
     if latest is not None and latest.limit is None and latest_limit is not None:
         return Metrics(
@@ -364,7 +385,11 @@ def claude_usage(usage: Any) -> tuple[int, int]:
     cache_read = integer(usage.get("cache_read_input_tokens")) or 0
     cache_creation = integer(usage.get("cache_creation_input_tokens")) or 0
     output = integer(usage.get("output_tokens")) or 0
-    return input_tokens + cache_read + cache_creation, input_tokens + cache_read + cache_creation + output
+    # Context counts everything occupying the window. The per-call total drops
+    # cache reads, because summing them across calls re-counts the whole prefix
+    # once per turn.
+    context = input_tokens + cache_read + cache_creation
+    return context, input_tokens + cache_creation + output
 
 
 def parse_claude_transcript(path: Path) -> Metrics | None:

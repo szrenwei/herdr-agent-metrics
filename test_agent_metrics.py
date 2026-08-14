@@ -72,7 +72,7 @@ class AgentMetricsTest(unittest.TestCase):
             metrics = agent_metrics.parse_rollout(path)
         self.assertEqual(metrics, agent_metrics.Metrics(100, 1_000, 1_000))
 
-    def test_claude_context_excludes_output_and_session_sums_all_calls(self) -> None:
+    def test_claude_context_keeps_cache_reads_but_session_total_drops_them(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "session.jsonl"
             rows = [
@@ -99,7 +99,52 @@ class AgentMetricsTest(unittest.TestCase):
             ]
             path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
             metrics = agent_metrics.parse_claude_transcript(path)
-        self.assertEqual(metrics, agent_metrics.Metrics(110, None, 127))
+        # Context is 3 + 100 + 7 = 110: cache reads occupy the window. The
+        # session total is (10 + 2) + (3 + 7 + 5) = 27 -- the 100 cache reads are
+        # the previous turns' tokens being re-reported, not new consumption.
+        self.assertEqual(metrics, agent_metrics.Metrics(110, None, 27))
+
+    def test_codex_session_total_excludes_cached_reads(self) -> None:
+        # A long Codex session re-reports its whole prefix every turn: observed
+        # 15,518,392 "total" against 14,809,344 cached, i.e. 709,048 real.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            row = {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"total_tokens": 212_814},
+                        "total_token_usage": {
+                            "total_tokens": 15_518_392,
+                            "input_tokens": 15_486_381,
+                            "cached_input_tokens": 14_809_344,
+                            "output_tokens": 32_011,
+                        },
+                        "model_context_window": 258_400,
+                    },
+                },
+            }
+            path.write_text(json.dumps(row) + "\n")
+            metrics = agent_metrics.parse_rollout(path)
+        self.assertEqual(metrics.session_tokens, 709_048)
+        # The window is still fully occupied -- context must not be discounted.
+        self.assertEqual(metrics.context_tokens, 212_814)
+
+    def test_cache_writes_count_as_consumption(self) -> None:
+        # Cache creation is new tokens paid for once; only reads are re-counted.
+        self.assertEqual(
+            agent_metrics.fresh_total(
+                {
+                    "input_tokens": 500,
+                    "cache_creation_input_tokens": 300,
+                    "cached_input_tokens": 400,
+                    "output_tokens": 50,
+                }
+            ),
+            # 500 + 300 + 400 + 50 summed, less the 400 read back.
+            850,
+        )
 
     def test_parse_claude_statusline_uses_exact_window(self) -> None:
         parsed = agent_metrics.parse_claude_statusline(
