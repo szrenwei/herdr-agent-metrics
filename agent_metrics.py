@@ -915,10 +915,11 @@ def refresh(pane_id: str | None, force: bool) -> int:
         return 0
     metrics = resolve_metrics(agent, pane)
     tokens = format_tokens(metrics) if metrics else dict(EMPTY_TOKENS)
-    report_tokens(pane_id, agent, tokens)
-    # Record only what we actually published, so a failed resolve retries rather
-    # than latching the pane to a session whose numbers never made it out.
-    store_published_session(pane_id, session if metrics else None)
+    published = report_tokens(pane_id, agent, tokens)
+    # Record only what actually reached the pane. Latching on a resolve that
+    # failed, or on a report Herdr rejected, would make the next working refresh
+    # treat the stale numbers as current and skip them.
+    store_published_session(pane_id, session if metrics and published else None)
     return 0
 
 

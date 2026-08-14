@@ -283,13 +283,14 @@ class AgentMetricsTest(unittest.TestCase):
         root: Path,
         pane: dict[str, object],
         metrics: agent_metrics.Metrics | None = agent_metrics.Metrics(10, 100, 20, None),
+        reported: bool = True,
     ) -> list[mock.Mock]:
         """Run refresh() against a fake pane, returning the report_tokens calls."""
         published: list[mock.Mock] = []
         with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(root)}, clear=False), \
                 mock.patch("agent_metrics.get_pane", return_value=pane), \
                 mock.patch("agent_metrics.resolve_metrics", return_value=metrics), \
-                mock.patch("agent_metrics.report_tokens") as report:
+                mock.patch("agent_metrics.report_tokens", return_value=reported) as report:
             agent_metrics.refresh(str(pane.get("pane_id")), False)
             published.extend(report.call_args_list)
         return published
@@ -325,6 +326,15 @@ class AgentMetricsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.refresh_with(root, self.working_pane("session-one"), metrics=None)
+            retry = self.refresh_with(root, self.working_pane("session-one"))
+            self.assertEqual(len(retry), 1)
+
+    def test_rejected_report_does_not_latch_the_pane_to_the_new_session(self) -> None:
+        # Same reasoning one step later: the metrics resolved, but Herdr refused
+        # the report, so nothing reached the pane and it must be retried.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.refresh_with(root, self.working_pane("session-one"), reported=False)
             retry = self.refresh_with(root, self.working_pane("session-one"))
             self.assertEqual(len(retry), 1)
 
