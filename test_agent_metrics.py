@@ -131,6 +131,49 @@ class AgentMetricsTest(unittest.TestCase):
         # The window is still fully occupied -- context must not be discounted.
         self.assertEqual(metrics.context_tokens, 212_814)
 
+    def test_all_cached_total_is_zero_not_the_context_fallback(self) -> None:
+        # A total made entirely of cache reads is a real zero. Falling back to
+        # the context size here would put back the very tokens being excluded.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            row = {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"total_tokens": 5_000},
+                        "total_token_usage": {
+                            "total_tokens": 5_000,
+                            "input_tokens": 5_000,
+                            "cached_input_tokens": 5_000,
+                            "output_tokens": 0,
+                        },
+                        "model_context_window": 100_000,
+                    },
+                },
+            }
+            path.write_text(json.dumps(row) + "\n")
+            metrics = agent_metrics.parse_rollout(path)
+        self.assertEqual(metrics.session_tokens, 0)
+        self.assertEqual(metrics.context_tokens, 5_000)
+
+    def test_missing_total_usage_still_falls_back_to_the_turn_size(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            row = {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"total_tokens": 4_200},
+                        "model_context_window": 100_000,
+                    },
+                },
+            }
+            path.write_text(json.dumps(row) + "\n")
+            metrics = agent_metrics.parse_rollout(path)
+        self.assertEqual(metrics.session_tokens, 4_200)
+
     def test_cache_writes_count_as_consumption(self) -> None:
         # Cache creation is new tokens paid for once; only reads are re-counted.
         self.assertEqual(

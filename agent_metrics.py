@@ -207,7 +207,11 @@ def parse_rollout(path: Path) -> Metrics | None:
         window = integer(info.get("model_context_window"))
         # Context keeps cache reads -- they occupy the window. The session total
         # drops them, or every turn re-counts the entire prefix.
-        session = fresh_total(info.get("total_token_usage")) or context
+        total_usage = info.get("total_token_usage")
+        # Fall back only when there is no usable total at all. A total that is
+        # entirely cache reads is a real zero, and `or context` there would
+        # resurrect exactly the tokens this is meant to exclude.
+        session = fresh_total(total_usage) if token_total(total_usage) else context
         latest = Metrics(context, window, session, latest_limit)
     if latest is not None and latest.limit is None and latest_limit is not None:
         return Metrics(
