@@ -34,6 +34,10 @@ INTEGRATION_STATE_VERSION = 1
 # guessing the newest thread in the working directory (which would collapse
 # several TraeX panes in one directory onto a single rollout).
 TRAEX_SIDECAR_SUBDIR = "traex-pane"
+# Which session the numbers currently shown on each pane came from, so a new
+# session can be detected without re-parsing a rollout on every status change.
+PUBLISHED_SESSION_SUBDIR = "published-session"
+EMPTY_TOKENS: dict[str, str | None] = {"context": None, "usage": None, "limit": None}
 
 
 class IntegrationError(RuntimeError):
@@ -258,15 +262,24 @@ def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> 
     return None
 
 
-def traex_sidecar_dir() -> Path:
+def cache_root() -> Path:
     configured = os.environ.get("XDG_CACHE_HOME")
     base = Path(configured).expanduser() if configured else Path.home() / ".cache"
-    return base / PLUGIN_ID / TRAEX_SIDECAR_SUBDIR
+    return base / PLUGIN_ID
+
+
+def traex_sidecar_dir() -> Path:
+    return cache_root() / TRAEX_SIDECAR_SUBDIR
+
+
+def sanitize_pane_id(pane_id: str) -> str:
+    """Pane ids contain ':', which is not portable in a filename stem."""
+    return "".join(char if char.isalnum() or char in "-_" else "_" for char in pane_id)
 
 
 def traex_sidecar_key(pane_id: str) -> str:
     """Mirror herdr-traex's pane-id sanitization for the sidecar filename stem."""
-    return "".join(char if char.isalnum() or char in "-_" else "_" for char in pane_id)
+    return sanitize_pane_id(pane_id)
 
 
 def traex_sidecar_rollout(pane_id: str) -> Path | None:
@@ -393,9 +406,42 @@ def parse_claude_transcript(path: Path) -> Metrics | None:
 
 
 def claude_cache_dir() -> Path:
-    configured = os.environ.get("XDG_CACHE_HOME")
-    base = Path(configured).expanduser() if configured else Path.home() / ".cache"
-    return base / PLUGIN_ID / "claude"
+    return cache_root() / "claude"
+
+
+def published_session_path(pane_id: str) -> Path:
+    return cache_root() / PUBLISHED_SESSION_SUBDIR / f"{sanitize_pane_id(pane_id)}.json"
+
+
+def load_published_session(pane_id: str) -> str | None:
+    """The session identity behind the numbers currently on this pane."""
+    try:
+        raw = json.loads(published_session_path(pane_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    value = raw.get("session")
+    return value if isinstance(value, str) and value else None
+
+
+def store_published_session(pane_id: str, session: str | None) -> None:
+    path = published_session_path(pane_id)
+    if session:
+        atomic_json(path, {"session": session})
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def pane_session_value(pane: Mapping[str, Any]) -> str | None:
+    session = pane.get("agent_session")
+    if not isinstance(session, Mapping):
+        return None
+    value = session.get("value")
+    return value if isinstance(value, str) and value else None
 
 
 def atomic_json(path: Path, value: Mapping[str, Any]) -> None:
@@ -845,13 +891,34 @@ def refresh(pane_id: str | None, force: bool) -> int:
         return 0
     agent = pane.get("agent")
     if not isinstance(agent, str) or agent not in SUPPORTED_AGENTS:
+        # The agent exited. Herdr drops `agent` but keeps the tokens we last
+        # published, so returning here leaves the sidebar advertising a finished
+        # session's totals indefinitely -- and no later refresh can clear them,
+        # because every one of them stops at this same check.
+        if pane.get("tokens"):
+            report_tokens(pane_id, agent if isinstance(agent, str) else "", EMPTY_TOKENS)
+        store_published_session(pane_id, None)
         return 0
+
+    session = pane_session_value(pane)
+    # A new session invalidates the displayed numbers outright -- they describe a
+    # different conversation. That outranks the settle gate below, which exists
+    # only to avoid re-parsing a rollout on every status change mid-turn: after a
+    # /clear the pane goes straight back to "working", so waiting for it to
+    # settle can leave the previous session's totals up for a whole turn. On
+    # Codex that reads as tens of millions of tokens, since its cumulative total
+    # includes cached input.
+    changed = session != load_published_session(pane_id)
+
     state = pane.get("agent_status")
-    if not force and isinstance(state, str) and state not in SETTLED_STATES:
+    if not force and not changed and isinstance(state, str) and state not in SETTLED_STATES:
         return 0
     metrics = resolve_metrics(agent, pane)
-    tokens = format_tokens(metrics) if metrics else {"context": None, "usage": None, "limit": None}
+    tokens = format_tokens(metrics) if metrics else dict(EMPTY_TOKENS)
     report_tokens(pane_id, agent, tokens)
+    # Record only what we actually published, so a failed resolve retries rather
+    # than latching the pane to a session whose numbers never made it out.
+    store_published_session(pane_id, session if metrics else None)
     return 0
 
 

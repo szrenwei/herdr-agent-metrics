@@ -68,6 +68,23 @@ sidecar serves the same purpose for TraeX panes, which Herdr does not tag with a
 session identity: it disambiguates multiple TraeX panes that share one working
 directory, which the `state_5.sqlite` fallback alone cannot.
 
+### When metrics are republished
+
+Refresh events skip panes that are still `working`, so a rollout is not
+re-parsed on every status change mid-turn. Two cases override that:
+
+- **The session changed.** After a `/clear` the pane starts a new session and
+  goes straight back to `working`, so waiting for it to settle would leave the
+  previous session's totals on screen for the whole first turn. The session
+  behind the published numbers is recorded per pane under
+  `$XDG_CACHE_HOME/herdr-agent-metrics/published-session/`, and a change
+  republishes immediately. This is most visible on Codex, whose cumulative total
+  includes cached input and so reads in the tens of millions.
+- **The agent exited.** Herdr drops the pane's `agent` but keeps the published
+  tokens, so they are cleared once on the next refresh. Otherwise they stay on
+  the sidebar indefinitely, since every later refresh stops at the same
+  unsupported-agent check.
+
 ### Exact Claude context window
 
 Claude transcripts contain current token counts but do not consistently carry
