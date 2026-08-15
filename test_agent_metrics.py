@@ -189,6 +189,48 @@ class AgentMetricsTest(unittest.TestCase):
             )
             self.assertIn(mine, guarded.name, "must not adopt a claimed session")
 
+    def test_claim_guard_matches_session_meta_not_just_the_filename(self) -> None:
+        # A filename is not guaranteed to embed the session id -- which is why
+        # the exact-id lookup checks session_meta too. The guard must match the
+        # same way, or a claimed rollout slips through on a renamed file.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            root.mkdir(parents=True)
+            mine = "aaaaaaaa-0000-0000-0000-000000000001"
+            neighbour = "bbbbbbbb-0000-0000-0000-000000000002"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            # Newer, and its id lives only inside session_meta.
+            opaque = root / "rollout-2026-08-15T11-00-00-opaque.jsonl"
+            opaque.write_text(
+                "\n".join(
+                    json.dumps(row)
+                    for row in [
+                        {
+                            "type": "session_meta",
+                            "payload": {"cwd": "/repo", "id": neighbour},
+                        },
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "last_token_usage": {"total_tokens": 999_000},
+                                    "total_token_usage": {"total_tokens": 999_000},
+                                    "model_context_window": 258_400,
+                                },
+                            },
+                        },
+                    ]
+                )
+                + "\n"
+            )
+            os.utime(opaque, (2_000, 2_000))
+
+            found = agent_metrics.resolve_rollout(
+                root, None, "/repo", claimed=frozenset({neighbour})
+            )
+            self.assertIn(mine, found.name)
+
     def test_claimed_sessions_never_excludes_the_panes_own_id(self) -> None:
         # A pane that already has its own session must still resolve it -- the
         # exclusion is about *other* panes.

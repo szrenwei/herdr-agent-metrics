@@ -216,14 +216,26 @@ def first_json_rows(path: Path, count: int = 8) -> Iterable[dict[str, Any]]:
         return
 
 
-def rollout_cwd(path: Path) -> str | None:
+def rollout_identity(path: Path) -> tuple[str | None, set[str]]:
+    """This rollout's recorded cwd and the ids it answers to, in one read."""
     for row in first_json_rows(path):
         if row.get("type") != "session_meta":
             continue
         payload = row.get("payload")
-        if isinstance(payload, Mapping) and isinstance(payload.get("cwd"), str):
-            return str(payload["cwd"])
-    return None
+        if not isinstance(payload, Mapping):
+            continue
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+        ids = {
+            str(payload[key])
+            for key in ("id", "session_id")
+            if isinstance(payload.get(key), str)
+        }
+        return cwd, ids
+    return None, set()
+
+
+def rollout_cwd(path: Path) -> str | None:
+    return rollout_identity(path)[0]
 
 
 def recent_files(root: Path, pattern: str, limit: int = 250) -> list[Path]:
@@ -269,9 +281,14 @@ def resolve_rollout(
             # busiest and republishes its totals as its own. Skipping sessions
             # another pane already reports leaves the new pane blank for a
             # moment instead, which is the honest answer.
-            if any(path.name.endswith(f"{value}.jsonl") for value in claimed):
+            found, ids = rollout_identity(path)
+            # Filename first because it is free, then the recorded ids from the
+            # same read -- a filename is not guaranteed to embed the session id,
+            # which is why the exact-id lookup above also checks both.
+            if ids & claimed or any(
+                path.name.endswith(f"{value}.jsonl") for value in claimed
+            ):
                 continue
-            found = rollout_cwd(path)
             if found and os.path.realpath(found) == normalized_cwd:
                 return path
     return None
