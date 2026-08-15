@@ -145,6 +145,119 @@ class AgentMetricsTest(unittest.TestCase):
         self.assertEqual(tokens["usage"], "Σ 1.2m")
         self.assertEqual(tokens["limit"], "5h 75% left")
 
+    def write_codex_rollout(
+        self, root: Path, session: str, cwd: str, total: int, mtime: float
+    ) -> Path:
+        path = root / f"rollout-2026-08-15T10-00-00-{session}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"type": "session_meta", "payload": {"cwd": cwd, "id": session}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"total_tokens": total},
+                        "total_token_usage": {"total_tokens": total},
+                        "model_context_window": 258_400,
+                    },
+                },
+            },
+        ]
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_cwd_fallback_skips_a_session_another_pane_owns(self) -> None:
+        # Several Codex panes in one repo share a cwd. Until Herdr tags a new
+        # pane with its session id, the cwd fallback picks whichever rollout was
+        # written most recently -- a busy neighbour -- and the new pane reports
+        # that pane's totals as its own.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            mine = "aaaaaaaa-0000-0000-0000-000000000001"
+            neighbour = "bbbbbbbb-0000-0000-0000-000000000002"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            self.write_codex_rollout(root, neighbour, "/repo", 999_000, mtime=2_000)
+
+            # Without the guard the newest wins, which is the neighbour's.
+            unguarded = agent_metrics.resolve_rollout(root, None, "/repo")
+            self.assertIn(neighbour, unguarded.name)
+
+            guarded = agent_metrics.resolve_rollout(
+                root, None, "/repo", claimed=frozenset({neighbour})
+            )
+            self.assertIn(mine, guarded.name, "must not adopt a claimed session")
+
+    def test_claim_guard_matches_session_meta_not_just_the_filename(self) -> None:
+        # A filename is not guaranteed to embed the session id -- which is why
+        # the exact-id lookup checks session_meta too. The guard must match the
+        # same way, or a claimed rollout slips through on a renamed file.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            root.mkdir(parents=True)
+            mine = "aaaaaaaa-0000-0000-0000-000000000001"
+            neighbour = "bbbbbbbb-0000-0000-0000-000000000002"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            # Newer, and its id lives only inside session_meta.
+            opaque = root / "rollout-2026-08-15T11-00-00-opaque.jsonl"
+            opaque.write_text(
+                "\n".join(
+                    json.dumps(row)
+                    for row in [
+                        {
+                            "type": "session_meta",
+                            "payload": {"cwd": "/repo", "id": neighbour},
+                        },
+                        {
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "last_token_usage": {"total_tokens": 999_000},
+                                    "total_token_usage": {"total_tokens": 999_000},
+                                    "model_context_window": 258_400,
+                                },
+                            },
+                        },
+                    ]
+                )
+                + "\n"
+            )
+            os.utime(opaque, (2_000, 2_000))
+
+            found = agent_metrics.resolve_rollout(
+                root, None, "/repo", claimed=frozenset({neighbour})
+            )
+            self.assertIn(mine, found.name)
+
+    def test_claimed_sessions_never_excludes_the_panes_own_id(self) -> None:
+        # A pane that already has its own session must still resolve it -- the
+        # exclusion is about *other* panes.
+        panes = [
+            {"pane_id": "w1:p1", "agent_session": {"kind": "id", "value": "mine"}},
+            {"pane_id": "w1:p2", "agent_session": {"kind": "id", "value": "theirs"}},
+            {"pane_id": "w1:p3"},
+        ]
+        with mock.patch("agent_metrics.list_panes", return_value=panes):
+            self.assertEqual(agent_metrics.claimed_sessions("w1:p1"), frozenset({"theirs"}))
+            self.assertEqual(
+                agent_metrics.claimed_sessions("w1:p3"), frozenset({"mine", "theirs"})
+            )
+
+    def test_an_exact_session_id_is_never_blocked_by_the_claim_guard(self) -> None:
+        # The guard applies only to the cwd guess. An id Herdr gave us is
+        # authoritative even if some other pane also reports it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            mine = "cccccccc-0000-0000-0000-000000000003"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            found = agent_metrics.resolve_rollout(
+                root, {"kind": "id", "value": mine}, "/repo", claimed=frozenset({mine})
+            )
+            self.assertIsNotNone(found)
+            self.assertIn(mine, found.name)
+
     def test_traex_state_database_resolves_latest_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -277,6 +390,87 @@ class AgentMetricsTest(unittest.TestCase):
         self.assertEqual(command[:5], ["herdr", "pane", "report-metadata", "w1:p2", "--source"])
         self.assertIn("context=25%", command)
         self.assertIn("--clear-token", command)
+
+    def refresh_with(
+        self,
+        root: Path,
+        pane: dict[str, object],
+        metrics: agent_metrics.Metrics | None = agent_metrics.Metrics(10, 100, 20, None),
+        reported: bool = True,
+    ) -> list[mock.Mock]:
+        """Run refresh() against a fake pane, returning the report_tokens calls."""
+        published: list[mock.Mock] = []
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(root)}, clear=False), \
+                mock.patch("agent_metrics.get_pane", return_value=pane), \
+                mock.patch("agent_metrics.resolve_metrics", return_value=metrics), \
+                mock.patch("agent_metrics.report_tokens", return_value=reported) as report:
+            agent_metrics.refresh(str(pane.get("pane_id")), False)
+            published.extend(report.call_args_list)
+        return published
+
+    def working_pane(self, session: str) -> dict[str, object]:
+        return {
+            "pane_id": "w1:p9",
+            "agent": "codex",
+            "agent_status": "working",
+            "agent_session": {"kind": "id", "value": session},
+            "cwd": "/tmp/project",
+            "tokens": {"usage": "Σ 43.6m"},
+        }
+
+    def test_working_pane_republishes_when_the_session_changes(self) -> None:
+        # A /clear starts a new session and the pane goes straight back to
+        # "working", so the settle gate would hold the previous session's totals
+        # up for the whole first turn.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = self.refresh_with(root, self.working_pane("session-one"))
+            self.assertEqual(len(first), 1, "first sighting of a session must publish")
+
+            same = self.refresh_with(root, self.working_pane("session-one"))
+            self.assertEqual(same, [], "an unchanged session must still be gated while working")
+
+            after_clear = self.refresh_with(root, self.working_pane("session-two"))
+            self.assertEqual(len(after_clear), 1, "a new session must publish even mid-turn")
+
+    def test_failed_resolve_does_not_latch_the_pane_to_the_new_session(self) -> None:
+        # Recording a session we never published numbers for would make the next
+        # refresh treat it as unchanged and skip it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.refresh_with(root, self.working_pane("session-one"), metrics=None)
+            retry = self.refresh_with(root, self.working_pane("session-one"))
+            self.assertEqual(len(retry), 1)
+
+    def test_rejected_report_does_not_latch_the_pane_to_the_new_session(self) -> None:
+        # Same reasoning one step later: the metrics resolved, but Herdr refused
+        # the report, so nothing reached the pane and it must be retried.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.refresh_with(root, self.working_pane("session-one"), reported=False)
+            retry = self.refresh_with(root, self.working_pane("session-one"))
+            self.assertEqual(len(retry), 1)
+
+    def test_exited_agent_clears_its_stale_tokens_once(self) -> None:
+        # Herdr drops `agent` when the process exits but keeps the tokens we
+        # published, and every later refresh stops at the same unsupported-agent
+        # check -- so without this the numbers are pinned to the sidebar forever.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dead = {
+                "pane_id": "w1:p9",
+                "agent": None,
+                "agent_status": "unknown",
+                "tokens": {"usage": "Σ 43.9m"},
+            }
+            calls = self.refresh_with(root, dead)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].args[2], agent_metrics.EMPTY_TOKENS)
+
+            dead_and_clean = dict(dead, tokens=None)
+            self.assertEqual(
+                self.refresh_with(root, dead_and_clean), [], "nothing left to clear"
+            )
 
     def test_claude_statusline_preserves_stdin_for_existing_command(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

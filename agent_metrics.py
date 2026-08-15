@@ -34,6 +34,10 @@ INTEGRATION_STATE_VERSION = 1
 # guessing the newest thread in the working directory (which would collapse
 # several TraeX panes in one directory onto a single rollout).
 TRAEX_SIDECAR_SUBDIR = "traex-pane"
+# Which session the numbers currently shown on each pane came from, so a new
+# session can be detected without re-parsing a rollout on every status change.
+PUBLISHED_SESSION_SUBDIR = "published-session"
+EMPTY_TOKENS: dict[str, str | None] = {"context": None, "usage": None, "limit": None}
 
 
 class IntegrationError(RuntimeError):
@@ -212,14 +216,26 @@ def first_json_rows(path: Path, count: int = 8) -> Iterable[dict[str, Any]]:
         return
 
 
-def rollout_cwd(path: Path) -> str | None:
+def rollout_identity(path: Path) -> tuple[str | None, set[str]]:
+    """This rollout's recorded cwd and the ids it answers to, in one read."""
     for row in first_json_rows(path):
         if row.get("type") != "session_meta":
             continue
         payload = row.get("payload")
-        if isinstance(payload, Mapping) and isinstance(payload.get("cwd"), str):
-            return str(payload["cwd"])
-    return None
+        if not isinstance(payload, Mapping):
+            continue
+        cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+        ids = {
+            str(payload[key])
+            for key in ("id", "session_id")
+            if isinstance(payload.get(key), str)
+        }
+        return cwd, ids
+    return None, set()
+
+
+def rollout_cwd(path: Path) -> str | None:
+    return rollout_identity(path)[0]
 
 
 def recent_files(root: Path, pattern: str, limit: int = 250) -> list[Path]:
@@ -231,7 +247,12 @@ def recent_files(root: Path, pattern: str, limit: int = 250) -> list[Path]:
     return files[:limit]
 
 
-def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> Path | None:
+def resolve_rollout(
+    root: Path,
+    session: Mapping[str, Any] | None,
+    cwd: str,
+    claimed: frozenset[str] = frozenset(),
+) -> Path | None:
     kind = session.get("kind") if isinstance(session, Mapping) else None
     value = session.get("value") if isinstance(session, Mapping) else None
     if kind == "path" and isinstance(value, str):
@@ -252,21 +273,78 @@ def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> 
     normalized_cwd = os.path.realpath(cwd) if cwd else ""
     if normalized_cwd:
         for path in files:
-            found = rollout_cwd(path)
+            # Only the cwd guess is filtered. An id above is authoritative.
+            #
+            # Several panes routinely share one repo, and this branch picks the
+            # most recently written rollout in it. A pane Herdr has not tagged
+            # yet -- a brand-new one -- therefore adopts whichever neighbour is
+            # busiest and republishes its totals as its own. Skipping sessions
+            # another pane already reports leaves the new pane blank for a
+            # moment instead, which is the honest answer.
+            found, ids = rollout_identity(path)
+            # Filename first because it is free, then the recorded ids from the
+            # same read -- a filename is not guaranteed to embed the session id,
+            # which is why the exact-id lookup above also checks both.
+            if ids & claimed or any(
+                path.name.endswith(f"{value}.jsonl") for value in claimed
+            ):
+                continue
             if found and os.path.realpath(found) == normalized_cwd:
                 return path
     return None
 
 
-def traex_sidecar_dir() -> Path:
+def list_panes() -> list[dict[str, Any]]:
+    try:
+        completed = subprocess.run(
+            ["herdr", "pane", "list"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    value = json_object(completed.stdout)
+    result = value.get("result") if value else None
+    panes = result.get("panes") if isinstance(result, Mapping) else None
+    if not isinstance(panes, list):
+        return []
+    return [dict(pane) for pane in panes if isinstance(pane, Mapping)]
+
+
+def claimed_sessions(pane_id: str) -> frozenset[str]:
+    """Session ids other panes are already reporting on."""
+    claimed = set()
+    for pane in list_panes():
+        if pane.get("pane_id") == pane_id:
+            continue
+        value = pane_session_value(pane)
+        if value:
+            claimed.add(value)
+    return frozenset(claimed)
+
+
+def cache_root() -> Path:
     configured = os.environ.get("XDG_CACHE_HOME")
     base = Path(configured).expanduser() if configured else Path.home() / ".cache"
-    return base / PLUGIN_ID / TRAEX_SIDECAR_SUBDIR
+    return base / PLUGIN_ID
+
+
+def traex_sidecar_dir() -> Path:
+    return cache_root() / TRAEX_SIDECAR_SUBDIR
+
+
+def sanitize_pane_id(pane_id: str) -> str:
+    """Pane ids contain ':', which is not portable in a filename stem."""
+    return "".join(char if char.isalnum() or char in "-_" else "_" for char in pane_id)
 
 
 def traex_sidecar_key(pane_id: str) -> str:
     """Mirror herdr-traex's pane-id sanitization for the sidecar filename stem."""
-    return "".join(char if char.isalnum() or char in "-_" else "_" for char in pane_id)
+    return sanitize_pane_id(pane_id)
 
 
 def traex_sidecar_rollout(pane_id: str) -> Path | None:
@@ -393,9 +471,42 @@ def parse_claude_transcript(path: Path) -> Metrics | None:
 
 
 def claude_cache_dir() -> Path:
-    configured = os.environ.get("XDG_CACHE_HOME")
-    base = Path(configured).expanduser() if configured else Path.home() / ".cache"
-    return base / PLUGIN_ID / "claude"
+    return cache_root() / "claude"
+
+
+def published_session_path(pane_id: str) -> Path:
+    return cache_root() / PUBLISHED_SESSION_SUBDIR / f"{sanitize_pane_id(pane_id)}.json"
+
+
+def load_published_session(pane_id: str) -> str | None:
+    """The session identity behind the numbers currently on this pane."""
+    try:
+        raw = json.loads(published_session_path(pane_id).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    value = raw.get("session")
+    return value if isinstance(value, str) and value else None
+
+
+def store_published_session(pane_id: str, session: str | None) -> None:
+    path = published_session_path(pane_id)
+    if session:
+        atomic_json(path, {"session": session})
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def pane_session_value(pane: Mapping[str, Any]) -> str | None:
+    session = pane.get("agent_session")
+    if not isinstance(session, Mapping):
+        return None
+    value = session.get("value")
+    return value if isinstance(value, str) and value else None
 
 
 def atomic_json(path: Path, value: Mapping[str, Any]) -> None:
@@ -815,7 +926,9 @@ def resolve_metrics(agent: str, pane: Mapping[str, Any]) -> Metrics | None:
     pane_id = pane_id if isinstance(pane_id, str) else ""
     if agent == "codex":
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
-        path = resolve_rollout(home / "sessions", session, cwd)
+        # Only the cwd guess can collide, and only that path pays for the lookup.
+        claimed = frozenset() if pane_session_value(pane) else claimed_sessions(pane_id)
+        path = resolve_rollout(home / "sessions", session, cwd, claimed)
         return parse_rollout(path) if path else None
     if agent == "traex":
         path = resolve_traex_rollout(session, cwd, pane_id)
@@ -845,13 +958,35 @@ def refresh(pane_id: str | None, force: bool) -> int:
         return 0
     agent = pane.get("agent")
     if not isinstance(agent, str) or agent not in SUPPORTED_AGENTS:
+        # The agent exited. Herdr drops `agent` but keeps the tokens we last
+        # published, so returning here leaves the sidebar advertising a finished
+        # session's totals indefinitely -- and no later refresh can clear them,
+        # because every one of them stops at this same check.
+        if pane.get("tokens"):
+            report_tokens(pane_id, agent if isinstance(agent, str) else "", EMPTY_TOKENS)
+        store_published_session(pane_id, None)
         return 0
+
+    session = pane_session_value(pane)
+    # A new session invalidates the displayed numbers outright -- they describe a
+    # different conversation. That outranks the settle gate below, which exists
+    # only to avoid re-parsing a rollout on every status change mid-turn: after a
+    # /clear the pane goes straight back to "working", so waiting for it to
+    # settle can leave the previous session's totals up for a whole turn. On
+    # Codex that reads as tens of millions of tokens, since its cumulative total
+    # includes cached input.
+    changed = session != load_published_session(pane_id)
+
     state = pane.get("agent_status")
-    if not force and isinstance(state, str) and state not in SETTLED_STATES:
+    if not force and not changed and isinstance(state, str) and state not in SETTLED_STATES:
         return 0
     metrics = resolve_metrics(agent, pane)
-    tokens = format_tokens(metrics) if metrics else {"context": None, "usage": None, "limit": None}
-    report_tokens(pane_id, agent, tokens)
+    tokens = format_tokens(metrics) if metrics else dict(EMPTY_TOKENS)
+    published = report_tokens(pane_id, agent, tokens)
+    # Record only what actually reached the pane. Latching on a resolve that
+    # failed, or on a report Herdr rejected, would make the next working refresh
+    # treat the stale numbers as current and skip them.
+    store_published_session(pane_id, session if metrics and published else None)
     return 0
 
 
