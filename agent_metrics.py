@@ -235,7 +235,12 @@ def recent_files(root: Path, pattern: str, limit: int = 250) -> list[Path]:
     return files[:limit]
 
 
-def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> Path | None:
+def resolve_rollout(
+    root: Path,
+    session: Mapping[str, Any] | None,
+    cwd: str,
+    claimed: frozenset[str] = frozenset(),
+) -> Path | None:
     kind = session.get("kind") if isinstance(session, Mapping) else None
     value = session.get("value") if isinstance(session, Mapping) else None
     if kind == "path" and isinstance(value, str):
@@ -256,10 +261,53 @@ def resolve_rollout(root: Path, session: Mapping[str, Any] | None, cwd: str) -> 
     normalized_cwd = os.path.realpath(cwd) if cwd else ""
     if normalized_cwd:
         for path in files:
+            # Only the cwd guess is filtered. An id above is authoritative.
+            #
+            # Several panes routinely share one repo, and this branch picks the
+            # most recently written rollout in it. A pane Herdr has not tagged
+            # yet -- a brand-new one -- therefore adopts whichever neighbour is
+            # busiest and republishes its totals as its own. Skipping sessions
+            # another pane already reports leaves the new pane blank for a
+            # moment instead, which is the honest answer.
+            if any(path.name.endswith(f"{value}.jsonl") for value in claimed):
+                continue
             found = rollout_cwd(path)
             if found and os.path.realpath(found) == normalized_cwd:
                 return path
     return None
+
+
+def list_panes() -> list[dict[str, Any]]:
+    try:
+        completed = subprocess.run(
+            ["herdr", "pane", "list"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if completed.returncode != 0:
+        return []
+    value = json_object(completed.stdout)
+    result = value.get("result") if value else None
+    panes = result.get("panes") if isinstance(result, Mapping) else None
+    if not isinstance(panes, list):
+        return []
+    return [dict(pane) for pane in panes if isinstance(pane, Mapping)]
+
+
+def claimed_sessions(pane_id: str) -> frozenset[str]:
+    """Session ids other panes are already reporting on."""
+    claimed = set()
+    for pane in list_panes():
+        if pane.get("pane_id") == pane_id:
+            continue
+        value = pane_session_value(pane)
+        if value:
+            claimed.add(value)
+    return frozenset(claimed)
 
 
 def cache_root() -> Path:
@@ -861,7 +909,9 @@ def resolve_metrics(agent: str, pane: Mapping[str, Any]) -> Metrics | None:
     pane_id = pane_id if isinstance(pane_id, str) else ""
     if agent == "codex":
         home = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
-        path = resolve_rollout(home / "sessions", session, cwd)
+        # Only the cwd guess can collide, and only that path pays for the lookup.
+        claimed = frozenset() if pane_session_value(pane) else claimed_sessions(pane_id)
+        path = resolve_rollout(home / "sessions", session, cwd, claimed)
         return parse_rollout(path) if path else None
     if agent == "traex":
         path = resolve_traex_rollout(session, cwd, pane_id)

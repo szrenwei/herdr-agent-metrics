@@ -145,6 +145,77 @@ class AgentMetricsTest(unittest.TestCase):
         self.assertEqual(tokens["usage"], "Σ 1.2m")
         self.assertEqual(tokens["limit"], "5h 75% left")
 
+    def write_codex_rollout(
+        self, root: Path, session: str, cwd: str, total: int, mtime: float
+    ) -> Path:
+        path = root / f"rollout-2026-08-15T10-00-00-{session}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"type": "session_meta", "payload": {"cwd": cwd, "id": session}},
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"total_tokens": total},
+                        "total_token_usage": {"total_tokens": total},
+                        "model_context_window": 258_400,
+                    },
+                },
+            },
+        ]
+        path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_cwd_fallback_skips_a_session_another_pane_owns(self) -> None:
+        # Several Codex panes in one repo share a cwd. Until Herdr tags a new
+        # pane with its session id, the cwd fallback picks whichever rollout was
+        # written most recently -- a busy neighbour -- and the new pane reports
+        # that pane's totals as its own.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            mine = "aaaaaaaa-0000-0000-0000-000000000001"
+            neighbour = "bbbbbbbb-0000-0000-0000-000000000002"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            self.write_codex_rollout(root, neighbour, "/repo", 999_000, mtime=2_000)
+
+            # Without the guard the newest wins, which is the neighbour's.
+            unguarded = agent_metrics.resolve_rollout(root, None, "/repo")
+            self.assertIn(neighbour, unguarded.name)
+
+            guarded = agent_metrics.resolve_rollout(
+                root, None, "/repo", claimed=frozenset({neighbour})
+            )
+            self.assertIn(mine, guarded.name, "must not adopt a claimed session")
+
+    def test_claimed_sessions_never_excludes_the_panes_own_id(self) -> None:
+        # A pane that already has its own session must still resolve it -- the
+        # exclusion is about *other* panes.
+        panes = [
+            {"pane_id": "w1:p1", "agent_session": {"kind": "id", "value": "mine"}},
+            {"pane_id": "w1:p2", "agent_session": {"kind": "id", "value": "theirs"}},
+            {"pane_id": "w1:p3"},
+        ]
+        with mock.patch("agent_metrics.list_panes", return_value=panes):
+            self.assertEqual(agent_metrics.claimed_sessions("w1:p1"), frozenset({"theirs"}))
+            self.assertEqual(
+                agent_metrics.claimed_sessions("w1:p3"), frozenset({"mine", "theirs"})
+            )
+
+    def test_an_exact_session_id_is_never_blocked_by_the_claim_guard(self) -> None:
+        # The guard applies only to the cwd guess. An id Herdr gave us is
+        # authoritative even if some other pane also reports it.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "sessions"
+            mine = "cccccccc-0000-0000-0000-000000000003"
+            self.write_codex_rollout(root, mine, "/repo", 11_000, mtime=1_000)
+            found = agent_metrics.resolve_rollout(
+                root, {"kind": "id", "value": mine}, "/repo", claimed=frozenset({mine})
+            )
+            self.assertIsNotNone(found)
+            self.assertIn(mine, found.name)
+
     def test_traex_state_database_resolves_latest_cwd(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
